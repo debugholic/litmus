@@ -133,7 +133,8 @@ public struct ProjectInjection: Sendable {
                 continue
             }
 
-            let result = try injector(path: file.path)
+            let original = try String(contentsOf: file, encoding: .utf8)
+            let result = injector.inject(source: original, path: file.path)
             guard !result.mutants.isEmpty else {
                 untouched += 1
                 continue
@@ -157,9 +158,17 @@ public struct ProjectInjection: Sendable {
                 continue
             }
 
-            try result.source.write(to: file, atomically: true, encoding: .utf8)
-            mutants.append(contentsOf: reachable)
-            progress("\(file.lastPathComponent): \(reachable.count)")
+            // Written again with only what runs. A switch left in the file but
+            // out of the run is one the build repair is never handed: when the
+            // compiler rejected it, the repair could not name it and took out
+            // every mutant in the file — under --changed, the change's own.
+            let written = reachable.count == result.mutants.count
+                ? result
+                : injector.inject(source: original, path: file.path, keeping: Set(reachable.map(\.switchName)))
+
+            try written.source.write(to: file, atomically: true, encoding: .utf8)
+            mutants.append(contentsOf: written.mutants)
+            progress("\(file.lastPathComponent): \(written.mutants.count)")
         }
 
         return Result(
