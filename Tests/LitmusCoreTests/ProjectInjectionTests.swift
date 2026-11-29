@@ -232,6 +232,71 @@ struct ProjectInjectionTests {
         #expect(copy.read("DerivedData/Old.swift") == nil)
     }
 
+    // MARK: - narrowed runs
+
+    private static let twoFunctions = """
+    func f(_ a: Bool, _ b: Bool) -> Bool {
+        return a && b
+    }
+    func g(_ a: Int, _ b: Int) -> Bool {
+        return a == b
+    }
+    """
+
+    /// The build repair can only take out a mutant it was handed. One left in
+    /// the file but out of the run — on a line the change did not touch — that
+    /// the compiler rejected was a switch it could not name, so it took out
+    /// every mutant in the file, the ones on the change included.
+    @Test("writes only the mutants on the changed lines into the copy")
+    func writesOnlyChanged() throws {
+        let source = try Sandbox(["Sources/A.swift": Self.twoFunctions])
+        let destination = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("litmus-copy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: destination) }
+
+        let result = try ProjectInjection(changed: ChangedLines(lines: ["Sources/A.swift": [5]]))(
+            project: source.root, workingCopy: destination
+        )
+
+        let copied = try String(contentsOf: destination.appendingPathComponent("Sources/A.swift"), encoding: .utf8)
+        #expect(!result.mutants.isEmpty)
+        #expect(result.mutants.allSatisfy { $0.line == 5 })
+        #expect(result.unchanged > 0)
+        #expect(Self.switches(in: copied) == Set(result.mutants.map { MutationSwitch.flagName($0.switchName) }))
+        #expect(copied.contains("return a && b"))
+    }
+
+    /// Coverage narrows the same way, and a mutant no test reaches is as
+    /// much out of the run.
+    @Test("writes only the mutants a test reaches into the copy")
+    func writesOnlyReached() throws {
+        let source = try Sandbox(["Sources/A.swift": Self.twoFunctions])
+        let destination = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("litmus-copy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: destination) }
+
+        let coverage = Coverage(files: [
+            "Sources/A.swift": .lines(covered: [1, 2, 3], accounted: [1, 2, 3, 4, 5, 6]),
+        ])
+        let result = try ProjectInjection(coverage: coverage)(project: source.root, workingCopy: destination)
+
+        let copied = try String(contentsOf: destination.appendingPathComponent("Sources/A.swift"), encoding: .utf8)
+        #expect(!result.mutants.isEmpty)
+        #expect(result.mutants.allSatisfy { $0.line == 2 })
+        #expect(result.uncovered > 0)
+        #expect(Self.switches(in: copied) == Set(result.mutants.map { MutationSwitch.flagName($0.switchName) }))
+        #expect(copied.contains("return a == b"))
+    }
+
+    /// The switches a file declares, one per mutant written into it.
+    private static func switches(in source: String) -> Set<String> {
+        let declared = try! NSRegularExpression(pattern: #"private var (__litmus_\w+): Bool \{ __litmus_on"#)
+        let range = NSRange(source.startIndex..., in: source)
+        return Set(declared.matches(in: source, range: range).compactMap {
+            Range($0.range(at: 1), in: source).map { String(source[$0]) }
+        })
+    }
+
     // MARK: - bookkeeping
 
     @Test("counts files that had nothing to mutate")

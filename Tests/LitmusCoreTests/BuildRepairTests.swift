@@ -20,24 +20,28 @@ struct BuildRepairTests {
         let copy: URL
         let mutants: [Mutant]
 
-        init(_ source: String) throws {
+        /// `changed` narrows the run to those lines, as `--changed` does.
+        init(_ source: String, changed: Set<Int>? = nil) throws {
             let base = URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("litmus-repair-\(UUID().uuidString)")
             project = base.appendingPathComponent("Project")
             copy = base.appendingPathComponent("Copy")
 
-            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            let sources = project.appendingPathComponent("Sources")
+            try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
             try source.write(
-                to: project.appendingPathComponent("Sample.swift"), atomically: true, encoding: .utf8
+                to: sources.appendingPathComponent("Sample.swift"), atomically: true, encoding: .utf8
             )
-            mutants = try ProjectInjection()(project: project, workingCopy: copy).mutants
+            mutants = try ProjectInjection(
+                changed: changed.map { ChangedLines(lines: ["Sources/Sample.swift": $0]) }
+            )(project: project, workingCopy: copy).mutants
         }
 
         deinit {
             try? FileManager.default.removeItem(at: project.deletingLastPathComponent())
         }
 
-        var file: String { copy.appendingPathComponent("Sample.swift").path }
+        var file: String { copy.appendingPathComponent("Sources/Sample.swift").path }
         var text: String { (try? String(contentsOfFile: file, encoding: .utf8)) ?? "" }
 
         func lineNumber(containing mutant: Mutant) -> Int {
@@ -52,7 +56,55 @@ struct BuildRepairTests {
         func repair(_ log: String) throws -> BuildRepair.Outcome {
             try repairer(log: log, mutants: mutants)
         }
+
+        /// Compiles the copy and repairs it until it builds, as a run does,
+        /// with the real compiler's errors. What comes back is every mutant
+        /// the repair took out.
+        func buildRepairing() throws -> [Mutant] {
+            var left = mutants
+            var removed: [Mutant] = []
+
+            for _ in 0..<10 {
+                guard let log = try Self.compile(file) else { return removed }
+                let outcome = try repairer(log: log, mutants: left)
+                guard !outcome.changedNothing else { throw Unrepaired(log: log) }
+
+                let ids = Set(outcome.removed.map(\.switchName))
+                left.removeAll { ids.contains($0.switchName) }
+                removed += outcome.removed
+            }
+            throw Unrepaired(log: try Self.compile(file) ?? "")
+        }
+
+        struct Unrepaired: Error {
+            let log: String
+        }
+
+        /// The compiler's errors for one file, or nil when it builds.
+        private static func compile(_ file: String) throws -> String? {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            process.arguments = ["swiftc", "-typecheck", file]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            let log = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return process.terminationStatus == 0 ? nil : String(decoding: log, as: UTF8.self)
+        }
     }
+
+    /// `+` on two arrays: the mutant to `-` builds neither as a call nor as
+    /// a copy.
+    private static let arrays = """
+    func all(_ mine: [Int], _ builtIn: [Int]) -> [Int] {
+        return mine + builtIn
+    }
+    func isEmpty(_ count: Int) -> Bool {
+        return count == 0
+    }
+    """
 
     /// A call takes numbers, `Comparable` and `Equatable`; a copy of the
     /// expression takes whatever the original did. Only a copy that fails
@@ -153,6 +205,45 @@ struct BuildRepairTests {
 
         #expect(outcome.changedNothing)
         #expect(injected.text == before)
+    }
+
+    // MARK: - with the compiler
+
+    @Test("takes out only the mutant the compiler rejects")
+    func compiledWholeFile() throws {
+        let injected = try Injected(Self.arrays)
+        let minus = try #require(injected.mutants.first { $0.line == 2 && $0.description == "changed + to -" })
+
+        let removed = try injected.buildRepairing()
+
+        #expect(removed == [minus])
+    }
+
+    /// `--changed` used to write the whole file's mutants and run only the
+    /// change's. The compiler rejected one on a line the change did not
+    /// touch, the repair was not handed it and could not name it, and it
+    /// took every mutant in the file out — eight on the change, none of
+    /// them rejected, reported as the compiler's.
+    @Test("narrowed to a change, takes out nothing the compiler did not reject")
+    func compiledChange() throws {
+        let injected = try Injected(Self.arrays, changed: [5])
+        #expect(!injected.mutants.isEmpty)
+        #expect(injected.mutants.allSatisfy { $0.line == 5 })
+
+        let removed = try injected.buildRepairing()
+
+        #expect(removed.isEmpty)
+    }
+
+    @Test("narrowed to a change with a rejected mutant on it, takes out only that one")
+    func compiledChangeWithRejection() throws {
+        let injected = try Injected(Self.arrays, changed: [2, 5])
+        let minus = try #require(injected.mutants.first { $0.line == 2 && $0.description == "changed + to -" })
+        #expect(injected.mutants.contains { $0.line == 5 })
+
+        let removed = try injected.buildRepairing()
+
+        #expect(removed == [minus])
     }
 
     @Test("reads only error lines from a build log")
