@@ -95,6 +95,75 @@ struct TestedScopeTests {
         #expect(!scope.contains(build.path("Other/B.swift")))
     }
 
+    /// A Tuist module's tests check the value types its interface declares,
+    /// with a plain import. Left out, `--only` on the interface skipped
+    /// every mutant in it as code the tests do not test.
+    @Test("adds the interface of a tested module when the tests import it")
+    func interfaceModule() throws {
+        let build = try FakeBuild()
+        try build.target("DomainTip", files: ["Tip/Sources/Service.swift": ""])
+        try build.target("DomainTipInterface", files: ["Tip/Interface/Sources/TipPack.swift": ""])
+        try build.target("DomainTipTesting", files: ["Tip/Testing/Sources/Fake.swift": ""])
+        try build.target("SharedInterface", files: ["Shared/Interface/Sources/Clock.swift": ""])
+        try build.target("DomainTipTests", files: [
+            "Tip/Tests/TipPackTests.swift": """
+            import DomainTip
+            import DomainTipInterface
+            import DomainTipTesting
+            import SharedInterface
+            import Testing
+            """,
+        ])
+
+        let scope = try #require(TestedScope.from(
+            xctestrun: try build.xctestrun(["DomainTipTests": ["TestHostPath": "x"]]),
+            derivedData: build.derivedData
+        ))
+        let target = try #require(scope.testTargets.first)
+
+        #expect(scope.modules == ["DomainTip", "DomainTipInterface"])
+        #expect(scope.contains(build.path("Tip/Interface/Sources/TipPack.swift")))
+        #expect(target.aims(at: build.path("Tip/Interface/Sources/TipPack.swift")))
+        #expect(scope.module(of: build.path("Tip/Interface/Sources/TipPack.swift")) == "DomainTipInterface")
+        #expect(!scope.contains(build.path("Tip/Testing/Sources/Fake.swift")))
+        #expect(!scope.contains(build.path("Shared/Interface/Sources/Clock.swift")))
+    }
+
+    /// Another feature's tests import the same interface to build their
+    /// fixtures; that does not make them tests of it.
+    @Test("leaves out an interface the tests import but do not test")
+    func otherInterface() throws {
+        let build = try FakeBuild()
+        try build.target("FeatureBoard", files: ["Board/Sources/View.swift": ""])
+        try build.target("FeatureBoardInterface", files: ["Board/Interface/Sources/Route.swift": ""])
+        try build.target("DomainTipInterface", files: ["Tip/Interface/Sources/TipPack.swift": ""])
+        try build.target("FeatureBoardTests", files: [
+            "Board/Tests/T.swift": "import DomainTipInterface\nimport FeatureBoard\nimport Testing\n",
+        ])
+
+        let scope = try #require(TestedScope.from(
+            xctestrun: try build.xctestrun(["FeatureBoardTests": ["TestHostPath": "x"]]),
+            derivedData: build.derivedData
+        ))
+
+        #expect(scope.modules == ["FeatureBoard"])
+        #expect(!scope.contains(build.path("Tip/Interface/Sources/TipPack.swift")))
+        #expect(!scope.contains(build.path("Board/Interface/Sources/Route.swift")))
+    }
+
+    @Test("reads the module out of every kind of import")
+    func importForms() {
+        #expect(TestedScope.imports(in: """
+        import Foundation
+        @testable import DomainTip
+          import DomainTipInterface
+        import struct Shared.Clock
+        import Shared.Sub
+        // import Commented
+        let x = 1
+        """) == ["Foundation", "DomainTip", "DomainTipInterface", "Shared", "Shared"])
+    }
+
     @Test("says which files each test target is aimed at")
     func perTarget() throws {
         let build = try FakeBuild()

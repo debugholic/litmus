@@ -149,7 +149,9 @@ tool wrote.
 
 **What the tests are aimed at.** Each test target names the modules it tests
 — by name, `CheckoutTests` for `Checkout`, and by `@testable
-import`. A mutant runs only against the test targets aimed at its module. On
+import`. An interface that goes with one of those, `CheckoutInterface`, counts
+too when the tests import it: that is where the types they check are
+declared. A mutant runs only against the test targets aimed at its module. On
 one Tuist project a feature's seven tests reached over 1,200 files through
 the app that hosts them; they are run against that feature's two, because the
 rest would survive whatever they said. A mutant several targets test goes to
