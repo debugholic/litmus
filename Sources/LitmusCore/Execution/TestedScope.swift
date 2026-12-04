@@ -12,15 +12,16 @@ import SwiftSyntax
 ///
 /// The build knows better. Each test target is compiled from a list of files,
 /// and so is each module; the modules a test target is aimed at are the one
-/// it is named after and the ones it imports with `@testable`.
+/// it is named after, the ones it imports with `@testable`, and the
+/// `<Module>Interface` of each of those that it imports.
 public struct TestedScope: Sendable, Equatable {
     /// A test target and the files it was compiled from.
     public struct TestTarget: Sendable, Equatable {
         public let name: String
         /// The test target's own sources.
         public let files: [String]
-        /// The sources of the modules it tests: the one it is named after and
-        /// the ones it imports with `@testable`.
+        /// The sources of the modules it tests: the one it is named after,
+        /// the ones it imports with `@testable`, and their interfaces.
         let aimedAt: Set<String>
 
         public init(name: String, files: [String], aimedAt: Set<String> = []) {
@@ -109,10 +110,19 @@ extension TestedScope {
             let sources = sources(ofModule: target)
 
             var aimedAt = [moduleName(forTestTarget: target)]
+            var imported: Set<String> = []
             for source in sources {
                 guard let text = try? String(contentsOfFile: source, encoding: .utf8) else { continue }
                 aimedAt.append(contentsOf: testableImports(in: text))
+                imported.formUnion(imports(in: text))
             }
+            // A module's tests check the types its interface declares, with a
+            // plain import: `DomainTipTests` builds `TipPack`s from
+            // `DomainTipInterface`. Other plain imports stay out; every test
+            // target in a project may import the same shared interface.
+            aimedAt += aimedAt
+                .map { $0 + "Interface" }
+                .filter { imported.contains($0) }
             aimedAt = aimedAt.filter { fileLists[$0] != nil }
 
             modules.append(contentsOf: aimedAt)
@@ -293,6 +303,22 @@ extension TestedScope {
         }
         return target
     }
+
+    /// Every module the source imports, with or without `@testable`.
+    static func imports(in source: String) -> [String] {
+        source.split(separator: "\n").compactMap { line in
+            var words = line.split(whereSeparator: \.isWhitespace)
+            if words.first == "@testable" { words.removeFirst() }
+            guard words.count >= 2, words[0] == "import" else { return nil }
+            // `import struct Foo.Bar` and `import Foo.Bar` both import Foo.
+            let path = words.count >= 3 && Self.importKinds.contains(String(words[1])) ? words[2] : words[1]
+            return path.split(separator: ".").first.map(String.init)
+        }
+    }
+
+    private static let importKinds: Set<String> = [
+        "typealias", "struct", "class", "enum", "protocol", "let", "var", "func",
+    ]
 
     static func testableImports(in source: String) -> [String] {
         source.split(separator: "\n").compactMap { line in
